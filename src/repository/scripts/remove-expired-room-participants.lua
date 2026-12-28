@@ -1,6 +1,6 @@
 local participantsKey = KEYS[1]
 local currentTime = redis.call('TIME')
-local now = tonumber(currentTIme[1]) * 1000 + math.floor(tonumber(currentTime[2]) / 1000)
+local now = tonumber(currentTime[1]) * 1000 + math.floor(tonumber(currentTime[2]) / 1000)
 local entries = redis.call('HGETALL', participantsKey)
 local expiredParticipants = {}
 

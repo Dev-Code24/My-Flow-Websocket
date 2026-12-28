@@ -3,20 +3,21 @@ import { RawData } from 'ws';
 import { ClientSocket, WsMessage, WsMessageType } from '../interfaces';
 import { broadcastToClient, broadcastToRoom, isHistoryEntryDraft } from '../utils';
 import { EDIT_SERVICE, HISTORY_SERVICE, YJS_SERVICE } from '../services';
-import { publishRoomMessage } from "../redis";
+import { publishRoomMessage } from '../redis';
+import { randomUUID } from 'node:crypto';
 
 export async function handleWebSocketMessage(
-  client: ClientSocket,
-  data: RawData,
-): Promise<void> {
-  const { roomId, participantId } = client;
+  client : ClientSocket,
+  data : RawData,
+) : Promise<void> {
+  const {roomId, participantId} = client;
 
-  let message: WsMessage;
-  
+  let message : WsMessage;
+
   try {
     message = JSON.parse(data.toString()) as WsMessage;
   } catch (error) {
-    console.error(`Failed to parse websocket message from ${participantId}`, error);
+    console.error(`Failed to parse websocket message from ${ participantId }`, error);
 
     return;
   }
@@ -24,15 +25,11 @@ export async function handleWebSocketMessage(
   switch (message.type) {
     case WsMessageType.YJS_UPDATE: {
       try {
-        await YJS_SERVICE.persistUpdate(roomId, message.message.updateId, message.message.update);
-
-        try {
-          await publishRoomMessage<WsMessageType.YJS_UPDATE>(roomId, message);
-        } catch (error) {
-          console.error(`Failed to publish YJS_UPDATE for room ${roomId}`, error);
-        }
-
-        broadcastToRoom<WsMessage<WsMessageType.YJS_UPDATE>>(roomId, message, client);
+        await YJS_SERVICE.persistUpdate(
+          roomId,
+          message.message.updateId,
+          message.message.update,
+        );
       } catch (error) {
         console.error('Failed to persist YJS_UPDATE', error);
       }
@@ -45,30 +42,24 @@ export async function handleWebSocketMessage(
         return;
       }
 
-      const { requestId, elements } = message.message;
+      const {requestId, elements} = message.message;
 
       try {
-        const result = await YJS_SERVICE.continueImport(roomId, requestId, elements);
+        await YJS_SERVICE.continueImport(roomId, requestId, elements);
 
-        if (result.status === 'committed') {
-          const yjsUpdateMessage: WsMessage<WsMessageType.YJS_UPDATE> = {
-            type: WsMessageType.YJS_UPDATE,
-            message: {
-              updateId: result.updateId,
-              update: result.update,
-            },
-          };
+        const documentUpdate = await YJS_SERVICE.getEncodedDocumentState(roomId);
 
-          try {
-            await publishRoomMessage<WsMessageType.YJS_UPDATE>(roomId, yjsUpdateMessage);
-          } catch (error) {
-            console.error(`Failed to publish YJS_UPDATE for room ${roomId}`, error);
-          }
+        const yjsUpdateMessage : WsMessage<WsMessageType.YJS_UPDATE> = {
+          type: WsMessageType.YJS_UPDATE,
+          message: {
+            updateId: randomUUID(),
+            update: documentUpdate,
+          },
+        };
 
-          broadcastToRoom<WsMessage<WsMessageType.YJS_UPDATE>>(roomId, yjsUpdateMessage);
-        }
+        broadcastToClient<WsMessage<WsMessageType.YJS_UPDATE>>(yjsUpdateMessage, client);
 
-        const completedMessage: WsMessage<WsMessageType.CONTINUE_IMPORT> = {
+        const completedMessage : WsMessage<WsMessageType.CONTINUE_IMPORT> = {
           type: WsMessageType.CONTINUE_IMPORT,
           message: {
             action: 'result',
@@ -79,9 +70,9 @@ export async function handleWebSocketMessage(
 
         broadcastToClient<WsMessage<WsMessageType.CONTINUE_IMPORT>>(completedMessage, client);
       } catch (error) {
-        console.error(`Failed Continue import for room ${roomId}`, error);
+        console.error(`Failed Continue import for room ${ roomId }`, error);
 
-        const failedMessage: WsMessage<WsMessageType.CONTINUE_IMPORT> = {
+        const failedMessage : WsMessage<WsMessageType.CONTINUE_IMPORT> = {
           type: WsMessageType.CONTINUE_IMPORT,
           message: {
             action: 'result',
@@ -104,7 +95,7 @@ export async function handleWebSocketMessage(
 
       try {
         const result = await HISTORY_SERVICE.commitEntry(roomId, participantId, message.message);
-        const response: WsMessage<WsMessageType.ROOM_HISTORY_STATE> = {
+        const response : WsMessage<WsMessageType.ROOM_HISTORY_STATE> = {
           type: WsMessageType.ROOM_HISTORY_STATE,
           message: result.state,
         };
@@ -113,7 +104,7 @@ export async function handleWebSocketMessage(
           try {
             await publishRoomMessage<WsMessageType.ROOM_HISTORY_STATE>(roomId, response);
           } catch (error) {
-            console.error(`Failed to publish ROOM_HISTORY_STATE for room ${roomId}`, error);
+            console.error(`Failed to publish ROOM_HISTORY_STATE for room ${ roomId }`, error);
           }
 
           broadcastToRoom(roomId, response);
@@ -128,79 +119,48 @@ export async function handleWebSocketMessage(
     }
 
     case WsMessageType.UNDO_REQUEST: {
-      const {expectedVersion } = message.message;
+      const {expectedVersion} = message.message;
       const result = await HISTORY_SERVICE.undo(roomId, expectedVersion);
 
-      if (result.status !== 'committed' && result.status !== 'already_committed') {
-        return;
-      }
-
-      const yjsUpdateMessage: WsMessage<WsMessageType.YJS_UPDATE> = {
-        type: WsMessageType.YJS_UPDATE,
-        message: {
-          updateId: result.updateId,
-          update: result.update,
-        },
-      };
-
-      try {
-        await publishRoomMessage<WsMessageType.YJS_UPDATE>(roomId, yjsUpdateMessage);
-      } catch (error) {
-        console.error(`Failed to publish YJS_UPDATE for room ${roomId}`, error);
-      }
-
-      broadcastToRoom<WsMessage<WsMessageType.YJS_UPDATE>>(roomId, yjsUpdateMessage);
-
-      const roomHistoryStateMessage: WsMessage<WsMessageType.ROOM_HISTORY_STATE> = {
-        type:
-        WsMessageType.ROOM_HISTORY_STATE,
+      const roomHistoryStateMessage : WsMessage<WsMessageType.ROOM_HISTORY_STATE> = {
+        type: WsMessageType.ROOM_HISTORY_STATE,
         message: result.state,
       };
+
+      if (result.status !== 'committed' && result.status !== 'already_committed') {
+        broadcastToClient<WsMessage<WsMessageType.ROOM_HISTORY_STATE>>(roomHistoryStateMessage, client);
+        return;
+      }
 
       try {
         await publishRoomMessage<WsMessageType.ROOM_HISTORY_STATE>(roomId, roomHistoryStateMessage);
       } catch (error) {
-        console.error(`Failed to publish ROOM_HISTORY_STATE for room ${roomId}`, error);
+        console.error(`Failed to publish ROOM_HISTORY_STATE for room ${ roomId }`, error);
       }
 
       broadcastToRoom<WsMessage<WsMessageType.ROOM_HISTORY_STATE>>(roomId, roomHistoryStateMessage);
+
       return;
     }
 
     case WsMessageType.REDO_REQUEST: {
-      const { expectedVersion } = message.message;
+      const {expectedVersion} = message.message;
       const result = await HISTORY_SERVICE.redo(roomId, expectedVersion);
 
-      if (result.status !== 'committed' && result.status !== 'already_committed') {
-        return;
-      }
-
-      const yjsUpdateMessage: WsMessage<WsMessageType.YJS_UPDATE> = {
-        type: WsMessageType.YJS_UPDATE,
-        message: {
-          updateId: result.updateId,
-          update: result.update,
-        },
-      };
-
-      try {
-        await publishRoomMessage<WsMessageType.YJS_UPDATE>(roomId, yjsUpdateMessage);
-      } catch (error) {
-        console.error(`Failed to publish YJS_UPDATE for room ${roomId}`, error);
-      }
-
-      broadcastToRoom<WsMessage<WsMessageType.YJS_UPDATE>>(roomId, yjsUpdateMessage);
-
-      const roomHistoryStateMessage: WsMessage<WsMessageType.ROOM_HISTORY_STATE> = {
-        type:
-        WsMessageType.ROOM_HISTORY_STATE,
+      const roomHistoryStateMessage : WsMessage<WsMessageType.ROOM_HISTORY_STATE> = {
+        type: WsMessageType.ROOM_HISTORY_STATE,
         message: result.state,
       };
+
+      if (result.status !== 'committed' && result.status !== 'already_committed') {
+        broadcastToClient<WsMessage<WsMessageType.ROOM_HISTORY_STATE>>(roomHistoryStateMessage, client);
+        return;
+      }
 
       try {
         await publishRoomMessage<WsMessageType.ROOM_HISTORY_STATE>(roomId, roomHistoryStateMessage);
       } catch (error) {
-        console.error(`Failed to publish ROOM_HISTORY_STATE for room ${roomId}`, error);
+        console.error(`Failed to publish ROOM_HISTORY_STATE for room ${ roomId }`, error);
       }
 
       broadcastToRoom<WsMessage<WsMessageType.ROOM_HISTORY_STATE>>(roomId, roomHistoryStateMessage);
@@ -209,21 +169,21 @@ export async function handleWebSocketMessage(
     }
 
     case WsMessageType.EDIT_BEGIN: {
-      const { editId, elementIds } = message.message;
+      const {editId, elementIds} = message.message;
 
       if (elementIds.length === 0) {
         return;
       }
 
       const accepted = await EDIT_SERVICE.beginEdit(
-          roomId,
-          participantId,
-          editId,
-          elementIds,
-        );
+        roomId,
+        participantId,
+        editId,
+        elementIds,
+      );
 
       if (accepted) {
-        const response: WsMessage<WsMessageType.EDIT_ACCEPTED> = {
+        const response : WsMessage<WsMessageType.EDIT_ACCEPTED> = {
           type: WsMessageType.EDIT_ACCEPTED,
           message: {
             editId,
@@ -235,7 +195,7 @@ export async function handleWebSocketMessage(
         return;
       }
 
-      const response: WsMessage<WsMessageType.EDIT_REJECTED> = {
+      const response : WsMessage<WsMessageType.EDIT_REJECTED> = {
         type: WsMessageType.EDIT_REJECTED,
         message: {
           editId,
@@ -248,7 +208,7 @@ export async function handleWebSocketMessage(
     }
 
     case WsMessageType.EDIT_KEEP_ALIVE: {
-      const { editId, elementIds } = message.message;
+      const {editId, elementIds} = message.message;
 
       await EDIT_SERVICE.keepAlive(
         roomId,
@@ -261,7 +221,7 @@ export async function handleWebSocketMessage(
     }
 
     case WsMessageType.EDIT_END: {
-      const { editId, elementIds } = message.message;
+      const {editId, elementIds} = message.message;
 
       await EDIT_SERVICE.endEdit(
         roomId,

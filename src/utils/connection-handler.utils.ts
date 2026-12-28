@@ -10,20 +10,20 @@ import {
 import { ROOM_MANAGER } from '../room-manager';
 import { HISTORY_SERVICE, YJS_SERVICE } from '../services';
 import { broadcastToClient, broadcastToRoom } from './broadcast.utils';
-import { publishRoomMessage, subscribeToRoom, unsubscribeFromRoom } from '../redis';
+import { publishRoomMessage, startRoomStream, stopRoomStream, subscribeToRoom, unsubscribeFromRoom } from '../redis';
 import { WS_INSTANCE_ID } from '../runtime';
 
-export async function handleConnectionOpen(req: WsRequest, client: ClientSocket): Promise<void> {
+export async function handleConnectionOpen(req : WsRequest, client : ClientSocket) : Promise<void> {
   const participant = req.participant;
-  const { roomId, displayName, participantId } = participant;
+  const {roomId, displayName, participantId} = participant;
 
   client.roomId = participant.roomId;
   client.displayName = participant.displayName;
   client.participantId = participant.participantId;
-  client.connectionId = `${WS_INSTANCE_ID}:${randomUUID()}`;
+  client.connectionId = `${ WS_INSTANCE_ID }:${ randomUUID() }`;
 
-  const connectionEstablishedRes: WsMessage<WsMessageType.CONNECTION_ESTABLISHED> = buildConnectionEstablishedResponse(participantId, roomId, displayName);
-  const userJoinedRes: WsMessage<WsMessageType.USER_JOINED> = buildUserJoinedResponse(participantId, displayName);
+  const connectionEstablishedRes : WsMessage<WsMessageType.CONNECTION_ESTABLISHED> = buildConnectionEstablishedResponse(participantId, roomId, displayName);
+  const userJoinedRes : WsMessage<WsMessageType.USER_JOINED> = buildUserJoinedResponse(participantId, displayName);
   const hasLocalParticipants = ROOM_MANAGER.getRoomParticipants(roomId).size > 0;
 
   if (!hasLocalParticipants) {
@@ -31,6 +31,7 @@ export async function handleConnectionOpen(req: WsRequest, client: ClientSocket)
   }
 
   const isNewParticipant = await ROOM_MANAGER.join(client);
+  startRoomStream(roomId);
 
   const presenceHeartbeat = setInterval(() => {
     void ROOM_MANAGER
@@ -41,7 +42,7 @@ export async function handleConnectionOpen(req: WsRequest, client: ClientSocket)
         }
       })
       .catch((error) => {
-        console.error(`Failed room heartbeat for ${client.participantId}`, error);
+        console.error(`Failed room heartbeat for ${ client.participantId }`, error);
       });
   }, 10_000);
 
@@ -52,27 +53,27 @@ export async function handleConnectionOpen(req: WsRequest, client: ClientSocket)
   });
 
   client.on('error', (error) => {
-    console.error(`Socket error for ${client.participantId}`, error);
+    console.error(`Socket error for ${ client.participantId }`, error);
   });
 
   if (isNewParticipant) {
     try {
       await publishRoomMessage<WsMessageType.USER_JOINED>(roomId, userJoinedRes);
     } catch (error) {
-      console.error(`Failed to publish USER_JOINED for room ${roomId}`, error);
+      console.error(`Failed to publish USER_JOINED for room ${ roomId }`, error);
     }
 
     broadcastToRoom<WsMessage<WsMessageType.USER_JOINED>>(roomId, userJoinedRes, client);
   }
 
-  console.log(`${displayName} joined the room ${roomId}`);
-  console.log(`${roomId} has ${ ROOM_MANAGER.getRoomParticipants(roomId).size } participants`);
+  console.log(`${ displayName } joined the room ${ roomId }`);
+  console.log(`${ roomId } has ${ ROOM_MANAGER.getRoomParticipants(roomId).size } participants`);
 
   const participants = await ROOM_MANAGER.getGlobalParticipants(roomId);
-  const roomState: WsMessage<WsMessageType.ROOM_STATE> = buildRoomStateResponse(participants);
+  const roomState : WsMessage<WsMessageType.ROOM_STATE> = buildRoomStateResponse(participants);
   const historyState = await HISTORY_SERVICE.getRoomState(roomId);
 
-  const roomHistoryState: WsMessage<WsMessageType.ROOM_HISTORY_STATE> = {
+  const roomHistoryState : WsMessage<WsMessageType.ROOM_HISTORY_STATE> = {
     type: WsMessageType.ROOM_HISTORY_STATE,
     message: historyState,
   };
@@ -83,31 +84,37 @@ export async function handleConnectionOpen(req: WsRequest, client: ClientSocket)
 
   try {
     const initialUpdate = await YJS_SERVICE.getEncodedDocumentState(roomId);
-    const yjsSync: WsMessage<WsMessageType.YJS_SYNC> = buildYjsSyncResponse(initialUpdate);
+    const yjsSync : WsMessage<WsMessageType.YJS_SYNC> = buildYjsSyncResponse(initialUpdate);
 
     broadcastToClient<WsMessage<WsMessageType.YJS_SYNC>>(yjsSync, client);
   } catch (error) {
-    console.error(`Failed to synchronize Yjs document for room ${roomId}`, error);
+    console.error(`Failed to synchronize Yjs document for room ${ roomId }`, error);
     client.close(1011, 'Initial synchronization failed');
     return;
   }
 }
 
-async function handleConnectionClosed(client: ClientSocket): Promise<void> {
-  const didLeaveGlobally = await ROOM_MANAGER.leave(client);
+async function handleConnectionClosed(client : ClientSocket) : Promise<void> {
+  const leavePromise = ROOM_MANAGER.leave(client);
+
+  if (ROOM_MANAGER.getRoomParticipants(client.roomId).size === 0) {
+    stopRoomStream(client.roomId);
+  }
+
+  const didLeaveGlobally = await leavePromise;
 
   if (didLeaveGlobally) {
-    const userLeftRes: WsMessage<WsMessageType.USER_LEFT> = buildUserLeftResponse(client.participantId, client.displayName);
+    const userLeftRes : WsMessage<WsMessageType.USER_LEFT> = buildUserLeftResponse(client.participantId, client.displayName);
 
     try {
       await publishRoomMessage<WsMessageType.USER_LEFT>(client.roomId, userLeftRes);
     } catch (error) {
-      console.error(`Failed to publish USER_LEFT for room ${client.roomId}`, error);
+      console.error(`Failed to publish USER_LEFT for room ${ client.roomId }`, error);
     }
 
     broadcastToRoom<WsMessage<WsMessageType.USER_LEFT>>(client.roomId, userLeftRes);
 
-    console.log(`${client.displayName} left the room ${client.roomId}`);
+    console.log(`${ client.displayName } left the room ${ client.roomId }`);
   }
 
   const hasLocalParticipants = ROOM_MANAGER.getRoomParticipants(client.roomId).size > 0;
@@ -116,7 +123,7 @@ async function handleConnectionClosed(client: ClientSocket): Promise<void> {
     try {
       await unsubscribeFromRoom(client.roomId);
     } catch (error) {
-      console.error(`Failed to unsubscribe from room ${client.roomId}`, error);
+      console.error(`Failed to unsubscribe from room ${ client.roomId }`, error);
     }
   }
 }
